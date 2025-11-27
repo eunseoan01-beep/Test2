@@ -1,0 +1,239 @@
+
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>신관 2층 경로 안내기</title>
+<style>
+  body { font-family: Arial, sans-serif; padding:18px; background: #f6f6f8; }
+  h1 { font-size:18px; margin:0 0 8px 0; }
+  .controls { margin:8px 0 14px 0; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  select, button { padding:8px; font-size:14px; }
+  .map-wrap { position:relative; max-width:1100px; border:1px solid #ddd; background:white; }
+  img#floor { display:block; width:100%; height:auto; }
+  svg.overlay { position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:none; }
+  .legend { margin-top:10px; font-size:13px; color:#333; }
+  .place-dot { pointer-events:auto; }
+  .info { margin-top:10px; font-size:13px; color:#555; }
+  .small { font-size:12px; color:#666; }
+</style>
+</head>
+<body>
+<h1>신관 2층 경로 안내기</h1>
+<p class="small">왼쪽 첫 번째 사진(신관 2층 전개도)을 기준으로 만든 간단한 데모예요. 현재위치와 목적지를 고르면 빨간 경로가 표시됩니다.</p>
+
+<div class="controls">
+  <label>현재 위치:
+    <select id="from"></select>
+  </label>
+  <label>목적지:
+    <select id="to"></select>
+  </label>
+  <button id="find">경로 표시</button>
+  <button id="reset">초기화</button>
+</div>
+
+<div class="map-wrap" id="mapWrap">
+  <!-- Use the uploaded image present in the notebook filesystem -->
+  <img id="floor" src="IMG_6839.jpeg" alt="신관 2층 전개도 (floorplan)"/>
+  <svg class="overlay" id="overlay" viewBox="0 0 1000 600" preserveAspectRatio="xMidYMid slice">
+    <!-- we'll draw nodes, edges, path here using percentage-like coordinates (0-1000,0-600) -->
+    <defs>
+      <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="strokeWidth">
+        <path d="M0,0 L10,5 L0,10 z" fill="#c0392b" />
+      </marker>
+    </defs>
+    <g id="edges" stroke="#888" stroke-width="3" fill="none"></g>
+    <g id="path" stroke="#c0392b" stroke-width="6" fill="none" marker-end="url(#arrow)"></g>
+    <g id="nodes"></g>
+  </svg>
+</div>
+
+<div class="legend">
+  <strong>장소 목록 (입력 가능한 항목)</strong>: 진학상담실, 서버실, 9-5, 9-6, 컴퓨터실, 진학부, 12-1, 12-2, 12-5, 12-4, 12-3, 출입구(왼쪽), 출입구(오른쪽)
+</div>
+<div class="info">알림: 이 데모는 실제 도면 좌표를 수치화한 간단한 모델입니다. 실제 이동 시 통로, 계단, 출입문 등을 참고하세요.</div>
+
+<script>
+/*
+ Graph model:
+ Coordinates are in a 1000x600 SVG coordinate system (relative percentages).
+ The node positions are approximate and chosen to match the floorplan visually.
+*/
+const nodes = {
+  // left wing
+  "출입구(왼쪽)": {x:70, y:330},
+  "진학상담실": {x:150, y:340},
+  "서버실": {x:150, y:400},
+  // lower row rooms
+  "9-5": {x:300, y:420},
+  "9-6": {x:420, y:420},
+  "12-5": {x:540, y:420},
+  "12-4": {x:660, y:420},
+  "12-3": {x:780, y:420},
+  // corridor nodes (mid)
+  "corr-left": {x:220, y:280},
+  "corr-1": {x:360, y:280},
+  "corr-2": {x:480, y:280},
+  "corr-3": {x:600, y:280},
+  "corr-4": {x:720, y:280},
+  "corr-right": {x:860, y:280},
+  // upper rooms
+  "컴퓨터실": {x:380, y:150},
+  "진학부": {x:520, y:150},
+  "12-1": {x:660, y:150},
+  "12-2": {x:780, y:150},
+  "출입구(오른쪽)": {x:900, y:280}
+};
+
+// adjacency (bidirectional)
+const edges = [
+  ["출입구(왼쪽)","진학상담실"],
+  ["진학상담실","서버실"],
+  ["진학상담실","corr-left"],
+  ["서버실","9-5"],
+  ["corr-left","corr-1"],
+  ["corr-1","corr-2"],
+  ["corr-2","corr-3"],
+  ["corr-3","corr-4"],
+  ["corr-4","corr-right"],
+  ["corr-right","출입구(오른쪽)"],
+  // room connections to corridor
+  ["corr-1","9-5"],
+  ["corr-1","9-6"],
+  ["corr-2","컴퓨터실"],
+  ["corr-2","9-6"],
+  ["corr-2","12-5"],
+  ["corr-3","진학부"],
+  ["corr-3","12-5"],
+  ["corr-3","12-4"],
+  ["corr-4","12-4"],
+  ["corr-4","12-3"],
+  ["corr-2","12-1"],
+  ["corr-3","12-2"],
+  ["corr-right","12-2"]
+];
+
+// build quick adjacency map
+const adj = {};
+for (const k in nodes) adj[k]=[];
+for (const e of edges){
+  const [a,b]=e;
+  adj[a].push(b);
+  adj[b].push(a);
+}
+
+// populate selects
+const placeNames = Object.keys(nodes).filter(n=>!n.startsWith("corr-"));
+const fromSel = document.getElementById('from');
+const toSel = document.getElementById('to');
+for (const p of placeNames){
+  const o1 = document.createElement('option'); o1.value=p; o1.textContent=p;
+  const o2 = document.createElement('option'); o2.value=p; o2.textContent=p;
+  fromSel.appendChild(o1); toSel.appendChild(o2);
+}
+// set defaults
+fromSel.value = "진학상담실";
+toSel.value = "12-3";
+
+const svg = document.getElementById('overlay');
+const nodesGroup = document.getElementById('nodes');
+const edgesGroup = document.getElementById('edges');
+const pathGroup = document.getElementById('path');
+
+function drawNodesAndEdges(){
+  edgesGroup.innerHTML=''; nodesGroup.innerHTML='';
+  // draw edges
+  for (const e of edges){
+    const [a,b]=e;
+    const A = nodes[a], B = nodes[b];
+    const line = document.createElementNS('http://www.w3.org/2000/svg','line');
+    line.setAttribute('x1',A.x); line.setAttribute('y1',A.y);
+    line.setAttribute('x2',B.x); line.setAttribute('y2',B.y);
+    line.setAttribute('stroke-linecap','round');
+    edgesGroup.appendChild(line);
+  }
+  // draw nodes (visible dots for named places)
+  for (const name of placeNames){
+    const pt = nodes[name];
+    const g = document.createElementNS('http://www.w3.org/2000/svg','g');
+    g.setAttribute('transform',`translate(${pt.x},${pt.y})`);
+    const circle = document.createElementNS('http://www.w3.org/2000/svg','circle');
+    circle.setAttribute('r',8); circle.setAttribute('fill','#fff'); circle.setAttribute('stroke','#2c3e50'); circle.setAttribute('stroke-width',2);
+    circle.setAttribute('class','place-dot');
+    g.appendChild(circle);
+    const txt = document.createElementNS('http://www.w3.org/2000/svg','text');
+    txt.setAttribute('x',12); txt.setAttribute('y',6); txt.setAttribute('font-size',12); txt.setAttribute('fill','#222');
+    txt.textContent = name;
+    g.appendChild(txt);
+    nodesGroup.appendChild(g);
+  }
+}
+
+drawNodesAndEdges();
+
+function bfsPath(start, goal){
+  // simple BFS to find shortest path in unweighted graph
+  const q = [start];
+  const prev = {}; prev[start]=null;
+  while(q.length){
+    const u = q.shift();
+    if (u===goal) break;
+    for (const v of adj[u]){
+      if (!(v in prev)){
+        prev[v]=u; q.push(v);
+      }
+    }
+  }
+  if (!(goal in prev)) return null;
+  const path = [];
+  let cur = goal;
+  while(cur!==null){ path.push(cur); cur=prev[cur]; }
+  path.reverse();
+  return path;
+}
+
+function drawPath(path){
+  pathGroup.innerHTML='';
+  if (!path || path.length<2) return;
+  // create polyline points
+  const pts = path.map(name => {
+    const p = nodes[name];
+    return `${p.x},${p.y}`;
+  }).join(' ');
+  const poly = document.createElementNS('http://www.w3.org/2000/svg','polyline');
+  poly.setAttribute('points', pts);
+  poly.setAttribute('stroke-linecap','round');
+  poly.setAttribute('stroke-linejoin','round');
+  pathGroup.appendChild(poly);
+
+  // also draw small arrows between segments
+  for (let i=0;i<path.length-1;i++){
+    const a = nodes[path[i]], b = nodes[path[i+1]];
+    const seg = document.createElementNS('http://www.w3.org/2000/svg','line');
+    seg.setAttribute('x1',a.x); seg.setAttribute('y1',a.y);
+    seg.setAttribute('x2',b.x); seg.setAttribute('y2',b.y);
+    seg.setAttribute('stroke','#c0392b'); seg.setAttribute('stroke-width','6'); seg.setAttribute('stroke-linecap','round');
+    seg.setAttribute('marker-end','url(#arrow)');
+    pathGroup.appendChild(seg);
+  }
+}
+
+document.getElementById('find').addEventListener('click', ()=>{
+  const from = fromSel.value, to = toSel.value;
+  if (from===to){ alert('현재 위치와 목적지가 같습니다.'); return; }
+  const p = bfsPath(from,to);
+  if (!p){ alert('경로를 찾을 수 없습니다. (데모 맵의 연결 상태를 확인하세요)'); return; }
+  drawPath(p);
+});
+
+document.getElementById('reset').addEventListener('click', ()=>{
+  pathGroup.innerHTML=''; drawNodesAndEdges();
+});
+
+// initial draw
+drawNodesAndEdges();
+</script>
+</body>
+</html>
